@@ -2,19 +2,19 @@
 
 use cosmic::{
     iced::{
-        Size,
         alignment::Horizontal,
         keyboard::{Key, Modifiers},
         widget::scrollable::Viewport,
+        Point, Size,
     },
-    widget::{ToastId, color_picker::ColorPickerUpdate, segmented_button},
+    widget::{color_picker::ColorPickerUpdate, segmented_button, ToastId},
 };
 use smol_str::SmolStr;
 use std::{path::PathBuf, sync::Arc};
 use trash::TrashItem;
 use viewer_canvas::CanvasMessage;
 use viewer_config::AppTheme;
-use viewer_core::{ArchiveCatalog, LoadedArchiveImage};
+use viewer_core::{ArchiveCatalog, LoadedArchiveImage, LoadedArchiveThumbnail};
 use viewer_tools::{
     annotate::{AnnotateColor, AnnotateTool},
     crop::CropRatio,
@@ -56,6 +56,8 @@ pub enum ViewerMessage {
     ArchiveOpened(u64, Result<ArchiveCatalog, String>),
     ArchiveFilesScanned(u64, Result<Vec<(PathBuf, u64)>, String>),
     ArchiveImageLoaded(u64, usize, Result<LoadedArchiveImage, String>),
+    ArchiveCoverShow(usize),
+    ArchiveCoverLoaded(u64, PathBuf, Result<Option<LoadedArchiveThumbnail>, String>),
     OpenFileDialog,
     OpenFolderDialog,
     OpenRecent(usize),
@@ -82,6 +84,7 @@ pub enum ViewerMessage {
     Unsaved(UnsavedChoice),
     Nav(NavMessage),
     WindowResized(Size),
+    PointerMoved(Point),
     KeyPressed(Key, Modifiers, Option<SmolStr>),
     Image(ImageMessage),
     Context(ContextMessage),

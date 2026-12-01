@@ -23,6 +23,7 @@ turbojpeg.workspace = true
 zune-image.workspace = true
 zune-core.workspace = true
 zip.workspace = true
+unrar-rs.workspace = true
 
 viewer-config = { path = "../viewer-config" }
 

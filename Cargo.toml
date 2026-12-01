@@ -55,6 +55,7 @@ turbojpeg = "1.4.0"
 zune-image = "0.5.0"
 zune-core = "0.5.0"
 zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
+unrar-rs = "=0.16.9"
 
 
 [workspace.dependencies.libcosmic]

@@ -6,16 +6,17 @@ Disclaimer: All of the committed codes in this fork are AI generated.
 - [current/total][folder_name/filename][image_resolution] in the lower left corner.
 - Clicking on the OSD brings out file selection dialog.
 
-### [New] Support browsing images inside ZIP archives
+### [New] Support browsing images inside ZIP and RAR archives
 - Images are decoded in memory without extraction to disk.
-- After delete, opens the next visible ZIP file in the same folder.
+- The archive sidebar lists ZIP and RAR files together.
+- After delete, opens the next visible archive in the same folder.
 - Thumbnails of every images are currently disabled in this mode.
 
 ### [New] Sidebar for list view of archives. 
 - When viewing images inside an archive, the sidebar lists other archives files in the same folder.
+- Cover thumbnails use each archive's first naturally sorted image and load on demand for visible and adjacent rows.
 - Clickable.
 - Scrollable.
-- [WIP] Thumbnails of covers.
 
 ### [New Workflow] Added /.github/workflows/build.yml 
 - For Github Actions to build executables on workflow_dispatch (manual trigger).
@@ -35,7 +36,7 @@ Disclaimer: All of the committed codes in this fork are AI generated.
 - [DONE] Fix frame pacing, skipping problem
 - [] Jump to next folder/archive when going out of bound.	
 - [] For the listview of zip files, remove headers, change layout to single column with filename+(1 space)+filesize(interger)+(no space)+"MB"
-- [] rar cbr cbz support
+- [] cbr cbz support
 - [] log filename of deleted file to ~/recycled_by_image_viewer.log
 - [] keyboard 1-9 enable jumping to 10% to 90% position in curent folder/zip.
 - [] auto show left or right sidebar when mouse hover wihtin 0-10% or 90%-100% of app region, hide sidebars otherwise unless it was manually turned on.

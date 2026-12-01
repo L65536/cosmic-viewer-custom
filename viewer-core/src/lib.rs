@@ -8,7 +8,8 @@ pub mod nav;
 
 // Re-exports
 pub use archive::{
-    ArchiveCatalog, ArchiveEntry, ArchiveError, LoadedArchiveImage, archive_read_queue_is_full,
+    ArchiveCatalog, ArchiveEntry, ArchiveError, LoadedArchiveImage, LoadedArchiveThumbnail,
+    archive_read_queue_is_full, is_supported_archive, load_archive_cover_thumbnail,
 };
 pub use cache::{CachedImage, ImageCache};
 pub use clipboard::{ClipboardImage, image_mime_type};
