@@ -145,11 +145,37 @@ fn viewing_position_index(total: usize, digit: usize) -> Option<usize> {
         .then(|| (total - 1) / 10 * digit + (total - 1) % 10 * digit / 10)
 }
 
-fn sidebar_edge_visibility(x: f32, width: f32) -> (bool, bool) {
+fn sidebar_edge_visibility(
+    x: f32,
+    width: f32,
+    left_sidebar_width: f32,
+    right_sidebar_width: f32,
+) -> (bool, bool) {
     if width <= 0.0 || !(0.0..=width).contains(&x) {
         return (false, false);
     }
-    (x <= width * 0.1, x >= width * 0.9)
+    (x <= left_sidebar_width, x >= width - right_sidebar_width)
+}
+
+fn visible_item_scroll_offset(
+    item_top: f32,
+    item_height: f32,
+    viewport_top: f32,
+    viewport_height: f32,
+) -> Option<f32> {
+    if item_top < viewport_top {
+        Some(item_top)
+    } else if item_top + item_height > viewport_top + viewport_height {
+        Some((item_top + item_height - viewport_height).max(0.0))
+    } else {
+        None
+    }
+}
+
+fn archive_sidebar_width(window_width: Option<f32>) -> f32 {
+    // Match libcosmic's context drawer sizing, reserving its 360px content and
+    // 8px padding plus the 280px navigation bar and 8px padding.
+    window_width.map_or(344.0, |width| (width - 656.0).clamp(344.0, 480.0))
 }
 
 fn archive_list_label(path: &Path, size: u64) -> String {
@@ -379,9 +405,11 @@ fn trim_archive_cache(archive: &mut ArchiveView) {
 impl CosmicViewer {
     fn update_sidebar_hover(&mut self, position: Point) {
         self.pointer_position = Some(position);
+        let left_sidebar_width = self.nav_sidebar_width();
+        let right_sidebar_width = archive_sidebar_width(self.window_width);
         let (nav_auto_visible, context_auto_visible) =
             self.window_width.map_or((false, false), |width| {
-                sidebar_edge_visibility(position.x, width)
+                sidebar_edge_visibility(position.x, width, left_sidebar_width, right_sidebar_width)
             });
         self.nav_auto_visible = nav_auto_visible;
 
@@ -405,6 +433,27 @@ impl CosmicViewer {
 
     fn is_archive_mode(&self) -> bool {
         self.archive.is_some() || self.archive_opening
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn image_sidebar_panel_width(&self) -> f32 {
+        let space_xxs = f32::from(theme::active().cosmic().spacing.space_xxs);
+        space_xxs.mul_add(2.0, self.config.thumbnail_size.pixels() as f32) + 36.0
+    }
+
+    fn nav_sidebar_width(&self) -> f32 {
+        if self.is_archive_mode() {
+            return archive_sidebar_width(self.window_width);
+        }
+
+        let panel_width = self.image_sidebar_panel_width();
+        if self.is_narrow() {
+            let space_xxs = f32::from(theme::active().cosmic().spacing.space_xxs);
+            self.window_width
+                .map_or(panel_width, |width| (width - space_xxs).max(panel_width))
+        } else {
+            panel_width
+        }
     }
 
     fn selected_index(&self) -> Option<usize> {
@@ -772,6 +821,54 @@ impl CosmicViewer {
         idx as f32 * (cell_size + row_spacing)
     }
 
+    #[allow(clippy::cast_precision_loss)]
+    fn scroll_image_into_view(&self, idx: usize) -> Task<Action<ViewerMessage>> {
+        let item_top = self.grid_scroll_offset(idx);
+        let item_height = self.config.thumbnail_size.pixels() as f32;
+        let target = self.cur_scroll.as_ref().map_or(Some(item_top), |viewport| {
+            visible_item_scroll_offset(
+                item_top,
+                item_height,
+                viewport.absolute_offset().y,
+                viewport.bounds().height,
+            )
+        });
+
+        target.map_or_else(Task::none, |y| {
+            scroll_to(
+                self.scroll_id.clone(),
+                AbsoluteOffset {
+                    x: Some(0.0),
+                    y: Some(y),
+                },
+            )
+        })
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn scroll_archive_into_view(&self) -> Task<Action<ViewerMessage>> {
+        let Some(archive) = &self.archive else {
+            return Task::none();
+        };
+        let Some(index) = self
+            .archive_files
+            .iter()
+            .position(|(path, _)| path.file_name() == archive.catalog.path().file_name())
+        else {
+            return Task::none();
+        };
+
+        let cover_size = self.config.thumbnail_size.pixels().clamp(1, 96) as f32;
+        let row_height = cover_size + 14.0;
+        scroll_to(
+            self.scroll_id.clone(),
+            AbsoluteOffset {
+                x: Some(0.0),
+                y: Some(index as f32 * row_height),
+            },
+        )
+    }
+
     fn rebuild_nav_handles(&mut self) {
         self.nav_handles = self
             .nav
@@ -1055,6 +1152,11 @@ impl CosmicViewer {
                     fl!("menu-move-to-trash"),
                     ViewerMessage::MoveToTrash,
                 ));
+        } else {
+            items = items.push(menu_item(
+                fl!("menu-open-containing"),
+                ViewerMessage::OpenContaining,
+            ));
         }
         items = items.push(menu_item(
             fl!("menu-image-details"),
@@ -1996,7 +2098,8 @@ impl Application for CosmicViewer {
             .last_color
             .map(|c| Color::from_rgba(c[0], c[1], c[2], c[3]));
         let app_themes = vec![fl!("match-desktop"), fl!("dark"), fl!("light")];
-        core.nav_bar_set_toggled(config.show_navbar && flags.as_ref().is_none_or(|p| p.is_dir()));
+        core.nav_bar_set_toggled(true);
+        core.set_show_context(false);
         let mut viewer = Self {
             core,
             cur_scroll: None,
@@ -2220,11 +2323,14 @@ impl Application for CosmicViewer {
                         .into()
                 })
                 .fold(Column::new(), |column, item| column.push(item));
-            let content = scrollable(entries).height(Length::Fill);
+            let content = scrollable(entries)
+                .height(Length::Fill)
+                .id(self.scroll_id.clone())
+                .on_scroll(|viewport| Action::App(ViewerMessage::NavScroll(viewport)));
 
             return Some(
                 container(content)
-                    .width(Length::Fixed(260.0))
+                    .width(Length::Fixed(archive_sidebar_width(self.window_width)))
                     .height(Length::Fill)
                     .style(|_| container::Style {
                         background: Some(Background::Color(Color::from_rgb(0.08, 0.08, 0.08))),
@@ -2237,9 +2343,11 @@ impl Application for CosmicViewer {
 
         if self.is_archive_mode() {
             return Some(
-                container(Space::new().width(Length::Fixed(260.0)))
-                    .height(Length::Fill)
-                    .into(),
+                container(
+                    Space::new().width(Length::Fixed(archive_sidebar_width(self.window_width))),
+                )
+                .height(Length::Fill)
+                .into(),
             );
         }
 
@@ -2248,7 +2356,7 @@ impl Application for CosmicViewer {
         let t = t.cosmic();
         let space_xxs = f32::from(t.spacing.space_xxs);
         let space_s = f32::from(t.spacing.space_s);
-        let panel_width = space_xxs.mul_add(2.0, thumbnail_size as f32) + 36.0;
+        let panel_width = self.image_sidebar_panel_width();
 
         let active = self.nav.index().unwrap_or(0);
 
@@ -2439,14 +2547,35 @@ impl Application for CosmicViewer {
                 canvas
             }
         } else {
-            Column::new()
-                .push(Space::new().height(Length::Fill))
-                .push(text("No image selected").center())
-                .push(Space::new().height(Length::Fill))
-                .align_x(Horizontal::Center)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
+            let spacing = cosmic::theme::active().cosmic().spacing;
+            let welcome_card = container(
+                Column::new()
+                    .push(text::title3(fl!("empty-state-title")))
+                    .push(text::body(fl!("empty-state-open-prompt")))
+                    .push(text::title4(fl!("empty-state-image-types")))
+                    .push(text::body(viewer_core::nav::EXTENSIONS.join(", ")))
+                    .push(text::title4(fl!("empty-state-archive-types")))
+                    .push(text::body("ZIP, RAR"))
+                    .push(text::title4(fl!("empty-state-shortcuts-title")))
+                    .push(text::body(fl!("empty-state-shortcut-fullscreen")))
+                    .push(text::body(fl!("empty-state-shortcut-zoom")))
+                    .push(text::body(fl!("empty-state-shortcut-jump")))
+                    .spacing(spacing.space_s),
+            )
+            .padding(spacing.space_l)
+            .width(Length::Fill)
+            .max_width(640.0)
+            .class(cosmic::theme::Container::Card);
+
+            mouse_area(
+                container(welcome_card)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill),
+            )
+            .on_press(ViewerMessage::OpenFileDialog)
+            .into()
         };
 
         let spacing = cosmic::theme::active().cosmic().spacing;
@@ -2610,7 +2739,6 @@ impl Application for CosmicViewer {
                 &message,
                 ViewerMessage::CopyToClipboard
                     | ViewerMessage::CopyFilePath
-                    | ViewerMessage::OpenContaining
                     | ViewerMessage::Save
                     | ViewerMessage::SaveAs
                     | ViewerMessage::SavedAs(_)
@@ -2690,38 +2818,18 @@ impl Application for CosmicViewer {
                     return Task::none();
                 }
                 return future(async move {
+                    let all_images = viewer_core::nav::EXTENSIONS.iter().fold(
+                        FileFilter::new("All"),
+                        |filter, extension| {
+                            filter
+                                .extension(*extension)
+                                .extension(extension.to_ascii_uppercase())
+                        },
+                    );
                     let dialog = file_chooser::open::Dialog::new()
                         .title("Open Image")
                         .filter(
-                            FileFilter::new("All")
-                                .extension("jpg")
-                                .extension("JPG")
-                                .extension("jpeg")
-                                .extension("JPEG")
-                                .extension("png")
-                                .extension("PNG")
-                                .extension("gif")
-                                .extension("GIF")
-                                .extension("webp")
-                                .extension("WEBP")
-                                .extension("bmp")
-                                .extension("BMP")
-                                .extension("tiff")
-                                .extension("TIFF")
-                                .extension("tif")
-                                .extension("TIF")
-                                .extension("ico")
-                                .extension("ICO")
-                                .extension("avif")
-                                .extension("AVIF")
-                                .extension("hdr")
-                                .extension("HDR")
-                                .extension("svg")
-                                .extension("SVG")
-                                .extension("heif")
-                                .extension("HEIF")
-                                .extension("heic")
-                                .extension("HEIC")
+                            all_images
                                 .extension("zip")
                                 .extension("ZIP")
                                 .extension("rar")
@@ -2830,6 +2938,7 @@ impl Application for CosmicViewer {
                             cache: HashMap::new(),
                             pending: HashSet::new(),
                         });
+                        tasks.push(self.scroll_archive_into_view());
                         tasks.push(self.load_archive_window());
                     }
                     Err(error) => {
@@ -2859,6 +2968,7 @@ impl Application for CosmicViewer {
                     Ok(files) => {
                         self.archive_files = files;
                         self.archive_cover_unavailable.clear();
+                        tasks.push(self.scroll_archive_into_view());
                     }
                     Err(error) => {
                         self.archive_files.clear();
@@ -2969,10 +3079,24 @@ impl Application for CosmicViewer {
             }
             ViewerMessage::OpenRecent(_idx) => {}
             ViewerMessage::OpenContaining => {
-                if let Some(dir) = self.nav.dir()
-                    && let Err(e) = open::that(dir)
+                self.context_menu_position = None;
+                let containing_directory = self
+                    .archive
+                    .as_ref()
+                    .map(|archive| {
+                        archive
+                            .catalog
+                            .path()
+                            .parent()
+                            .filter(|directory| !directory.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."))
+                            .to_path_buf()
+                    })
+                    .or_else(|| self.nav.dir().map(Path::to_path_buf));
+                if let Some(directory) = containing_directory
+                    && let Err(error) = open::that(directory)
                 {
-                    tracing::error!("Failed to open containing folder: {e}");
+                    tracing::error!("Failed to open containing folder: {error}");
                 }
             }
             ViewerMessage::Save => {
@@ -3907,6 +4031,9 @@ impl Application for CosmicViewer {
                                 }
                             }
                         }
+                        if self.nav.index() == Some(idx) {
+                            tasks.push(self.scroll_image_into_view(idx));
+                        }
                     }
                 }
                 NavMessage::GridFocus(idx) => {
@@ -3955,6 +4082,7 @@ impl Application for CosmicViewer {
                         if !self.nav.is_empty() {
                             let idx = self.nav.index().unwrap_or(0);
                             tasks.push(self.load_nearby_thumbnails(idx, 10));
+                            tasks.push(self.scroll_image_into_view(idx));
                         }
 
                         if let Some(path) = self.nav.current().cloned()
@@ -5684,8 +5812,9 @@ fn tool_toggle_class(selected: bool) -> theme::Button {
 mod tests {
     use super::{
         adjust_page_turn_delay, archive_display_request_allowed, archive_list_label,
-        next_archive_in_directory, page_turn_allowed, recycle_log_line, scan_archive_files,
-        sidebar_edge_visibility, viewing_position_index,
+        archive_sidebar_width, next_archive_in_directory, page_turn_allowed, recycle_log_line,
+        scan_archive_files, sidebar_edge_visibility, viewing_position_index,
+        visible_item_scroll_offset,
     };
     use std::{
         fs,
@@ -5703,12 +5832,51 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_hover_edges_are_ten_percent_and_ignore_outside_positions() {
-        assert_eq!(sidebar_edge_visibility(0.0, 100.0), (true, false));
-        assert_eq!(sidebar_edge_visibility(10.0, 100.0), (true, false));
-        assert_eq!(sidebar_edge_visibility(90.0, 100.0), (false, true));
-        assert_eq!(sidebar_edge_visibility(100.0, 100.0), (false, true));
-        assert_eq!(sidebar_edge_visibility(-1.0, 100.0), (false, false));
+    fn sidebar_hover_edges_match_their_widths_and_ignore_outside_positions() {
+        assert_eq!(
+            sidebar_edge_visibility(0.0, 1000.0, 250.0, 350.0),
+            (true, false)
+        );
+        assert_eq!(
+            sidebar_edge_visibility(250.0, 1000.0, 250.0, 350.0),
+            (true, false)
+        );
+        assert_eq!(
+            sidebar_edge_visibility(251.0, 1000.0, 250.0, 350.0),
+            (false, false)
+        );
+        assert_eq!(
+            sidebar_edge_visibility(650.0, 1000.0, 250.0, 350.0),
+            (false, true)
+        );
+        assert_eq!(
+            sidebar_edge_visibility(649.0, 1000.0, 250.0, 350.0),
+            (false, false)
+        );
+        assert_eq!(
+            sidebar_edge_visibility(-1.0, 1000.0, 250.0, 350.0),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn scroll_offset_keeps_active_item_inside_the_viewport() {
+        assert_eq!(visible_item_scroll_offset(150.0, 50.0, 100.0, 200.0), None);
+        assert_eq!(
+            visible_item_scroll_offset(60.0, 50.0, 100.0, 200.0),
+            Some(60.0)
+        );
+        assert_eq!(
+            visible_item_scroll_offset(350.0, 60.0, 100.0, 300.0),
+            Some(110.0)
+        );
+    }
+
+    #[test]
+    fn archive_sidebar_matches_context_drawer_width_constraints() {
+        assert_eq!(archive_sidebar_width(None), 344.0);
+        assert_eq!(archive_sidebar_width(Some(800.0)), 344.0);
+        assert_eq!(archive_sidebar_width(Some(1200.0)), 480.0);
     }
 
     #[test]
