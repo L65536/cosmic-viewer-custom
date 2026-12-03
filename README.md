@@ -1,7 +1,7 @@
 Disclaimer: All of the committed codes in this fork are AI generated. 
 
 # What's new in this fork
-The original image viewer was an excellent starting points: very fast, compact, modern and functional.
+The original image viewer was an excellent starting point: very fast, compact, modern and functional.
 
 This fork contains some improvements and modifications based on personal perference and workflow style.
 
