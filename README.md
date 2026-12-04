@@ -10,6 +10,10 @@ This fork contains some improvements and modifications based on personal perfere
 - After delete, automatically opens the next visible ZIP file in the same folder.
 - Thumbnails of cover images of all other archive files of the same folder in the sidebar.
 
+### [New] Slideshow mode
+- [A] Toggles slideshow mode
+- [Q][W] Adjust slideshow speed
+
 ### [New] On screen information panel display 
 - OSD in the lower corner.
 - Clicking on the OSD brings out file selection dialog.
@@ -28,15 +32,15 @@ This fork contains some improvements and modifications based on personal perfere
 - [Home][End] = First or Last page
 - [F11] was already used for windowed/maximized toggle by OS/DE.
 - [1]to[9] quick jumping to 10% to 90% position within curent folder/archive.
-- [Q][W] adjust frame display delay when skimming.
+- [A] Slideshow mode toggle
+- [Q][W] decrease/increase frame display delay by 10 ms.
   
 # Work in progress:
-- [] Keyboard [A] slideshow mode toggle, auto loop.
 - [] Jump to next folder/archive when going out of bound.	
-- [Done] log filename of deleted file to ~/recycled_by_image_viewer.log
-- [Done] add "show source folder" to right mouse click menu
+- [Done] Log filename of deleted file to ~/recycled_by_image_viewer.log
+- [Done] Add "show source folder" to right mouse click menu
 - [Done] Display quick guide in welcome screen.
-- [Skip] Auto maximize window on launch
+- [Skip] Auto maximize window on launch, cannot get it working, DE limitation?
 - [Skip] Auto continue from last session on launch => Use path in command line argument instead. 
 
 Disclaimer: All of the committed the codes in this fork are AI generated. 

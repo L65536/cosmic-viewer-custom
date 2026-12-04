@@ -124,3 +124,13 @@ startup = Startup
 show-navbar = Show navigation bar on launch
 
 type-here = Type here...
+
+# Empty state
+empty-state-title = Welcome to COSMIC Viewer
+empty-state-open-prompt = Click here to choose an image or archive.
+empty-state-image-types = Supported image types
+empty-state-archive-types = Supported archive types
+empty-state-shortcuts-title = New Keyboard/Mouse shortcuts:
+empty-state-shortcut-fullscreen = [F5][Middle Click]: Fullscreen
+empty-state-shortcut-zoom = [+][-]: Zoom
+empty-state-shortcut-jump = [1]...[9]: Jump 10% within folder.
