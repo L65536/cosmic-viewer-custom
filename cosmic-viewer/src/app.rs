@@ -117,9 +117,9 @@ fn archive_display_request_allowed(
 
 fn adjust_page_turn_delay(delay_ms: u64, faster: bool) -> u64 {
     if faster {
-        (delay_ms / 2).max(1)
+        delay_ms.saturating_sub(10).max(10)
     } else {
-        delay_ms.saturating_mul(2)
+        delay_ms.saturating_add(10)
     }
 }
 
@@ -145,16 +145,20 @@ fn viewing_position_index(total: usize, digit: usize) -> Option<usize> {
         .then(|| (total - 1) / 10 * digit + (total - 1) % 10 * digit / 10)
 }
 
-fn sidebar_edge_visibility(
-    x: f32,
-    width: f32,
-    left_sidebar_width: f32,
-    right_sidebar_width: f32,
-) -> (bool, bool) {
+fn sidebar_edge_visibility(x: f32, width: f32) -> (bool, bool) {
     if width <= 0.0 || !(0.0..=width).contains(&x) {
         return (false, false);
     }
-    (x <= left_sidebar_width, x >= width - right_sidebar_width)
+    let edge_width = width * 0.1;
+    (x <= edge_width, x >= width - edge_width)
+}
+
+fn slideshow_next_index(current: Option<usize>, total: usize) -> Option<usize> {
+    (total > 0).then(|| {
+        current
+            .filter(|index| *index < total)
+            .map_or(0, |index| (index + 1) % total)
+    })
 }
 
 fn visible_item_scroll_offset(
@@ -321,6 +325,7 @@ pub struct CosmicViewer {
     last_wheel_page: Option<Instant>,
     last_keyboard_page: Option<Instant>,
     page_turn_delay_ms: u64,
+    slideshow_active: bool,
     viewport: ViewportManager,
     context_page: Option<ContextMessage>,
     context_menu_position: Option<Point>,
@@ -403,31 +408,43 @@ fn trim_archive_cache(archive: &mut ArchiveView) {
 }
 
 impl CosmicViewer {
-    fn update_sidebar_hover(&mut self, position: Point) {
-        self.pointer_position = Some(position);
-        let left_sidebar_width = self.nav_sidebar_width();
-        let right_sidebar_width = archive_sidebar_width(self.window_width);
-        let (nav_auto_visible, context_auto_visible) =
-            self.window_width.map_or((false, false), |width| {
-                sidebar_edge_visibility(position.x, width, left_sidebar_width, right_sidebar_width)
-            });
-        self.nav_auto_visible = nav_auto_visible;
+    fn has_sidebar_content(&self) -> bool {
+        self.archive.is_some() || self.viewport.image().is_some()
+    }
 
-        let nav_visible = self.config.show_navbar || nav_auto_visible;
-        if self.core.nav_bar_active() != nav_visible {
-            self.core.nav_bar_set_toggled(nav_visible);
+    fn hide_sidebars(&mut self) {
+        self.nav_auto_visible = false;
+        self.core.nav_bar_set_toggled(false);
+        self.context_page = None;
+        self.auto_context_page = false;
+        self.set_show_context(false);
+    }
+
+    fn update_sidebar_hover(&mut self, position: Point) {
+        let previous_position = self.pointer_position.replace(position);
+        if !self.has_sidebar_content() {
+            self.hide_sidebars();
+            return;
         }
 
-        if context_auto_visible {
-            if self.context_page.is_none() {
-                self.context_page = Some(ContextMessage::ImageDetails);
-                self.auto_context_page = true;
-                self.set_show_context(true);
-            }
-        } else if self.auto_context_page {
-            self.context_page = None;
-            self.auto_context_page = false;
-            self.set_show_context(false);
+        let edge_visibility = |position: Point| {
+            self.window_width.map_or((false, false), |width| {
+                sidebar_edge_visibility(position.x, width)
+            })
+        };
+        let (left_edge, right_edge) = edge_visibility(position);
+        let (previous_left_edge, previous_right_edge) =
+            previous_position.map_or((false, false), edge_visibility);
+
+        if left_edge && !previous_left_edge {
+            self.nav_auto_visible = true;
+            self.core.nav_bar_set_toggled(true);
+        }
+
+        if right_edge && !previous_right_edge && self.context_page.is_none() {
+            self.context_page = Some(ContextMessage::ImageDetails);
+            self.auto_context_page = true;
+            self.set_show_context(true);
         }
     }
 
@@ -439,21 +456,6 @@ impl CosmicViewer {
     fn image_sidebar_panel_width(&self) -> f32 {
         let space_xxs = f32::from(theme::active().cosmic().spacing.space_xxs);
         space_xxs.mul_add(2.0, self.config.thumbnail_size.pixels() as f32) + 36.0
-    }
-
-    fn nav_sidebar_width(&self) -> f32 {
-        if self.is_archive_mode() {
-            return archive_sidebar_width(self.window_width);
-        }
-
-        let panel_width = self.image_sidebar_panel_width();
-        if self.is_narrow() {
-            let space_xxs = f32::from(theme::active().cosmic().spacing.space_xxs);
-            self.window_width
-                .map_or(panel_width, |width| (width - space_xxs).max(panel_width))
-        } else {
-            panel_width
-        }
     }
 
     fn selected_index(&self) -> Option<usize> {
@@ -550,7 +552,7 @@ impl CosmicViewer {
                 self.archive_nav_bar_was_active =
                     Some(self.core.nav_bar_active() && self.config.show_navbar);
             }
-            self.core.nav_bar_set_toggled(true);
+            self.hide_sidebars();
             self.nav = NavState::new();
             self.nav_handles.clear();
             self.cache.clear();
@@ -2124,6 +2126,7 @@ impl Application for CosmicViewer {
             last_wheel_page: None,
             last_keyboard_page: None,
             page_turn_delay_ms: 10,
+            slideshow_active: false,
             viewport: ViewportManager::default(),
             context_page: None,
             context_menu_position: None,
@@ -2217,6 +2220,7 @@ impl Application for CosmicViewer {
         }
         let theme = viewer.config.app_theme.theme();
 
+        tasks.push(viewer.core.maximize(None, true));
         tasks.push(cosmic::command::set_theme(theme));
 
         (viewer, Task::batch(tasks))
@@ -2237,6 +2241,9 @@ impl Application for CosmicViewer {
     }
 
     fn context_drawer(&self) -> Option<context_drawer::ContextDrawer<'_, Self::Message>> {
+        if !self.has_sidebar_content() {
+            return None;
+        }
         let page = self.context_page?;
         let content = match page {
             ContextMessage::ImageDetails => self.image_details_page(),
@@ -2269,7 +2276,7 @@ impl Application for CosmicViewer {
     // reason: thumbnail size is a small in-range pixel count; exact as f32.
     #[allow(clippy::cast_precision_loss)]
     fn nav_bar(&self) -> Option<Element<'_, Action<Self::Message>>> {
-        if !self.core().nav_bar_active() {
+        if !self.has_sidebar_content() || !self.core().nav_bar_active() {
             return None;
         }
 
@@ -2560,6 +2567,9 @@ impl Application for CosmicViewer {
                     .push(text::body(fl!("empty-state-shortcut-fullscreen")))
                     .push(text::body(fl!("empty-state-shortcut-zoom")))
                     .push(text::body(fl!("empty-state-shortcut-jump")))
+                    .push(text::body(
+                        "[A] Slideshow mode toggle [Q][W] Adjust slideshow speed",
+                    ))
                     .spacing(spacing.space_s),
             )
             .padding(spacing.space_l)
@@ -2938,16 +2948,15 @@ impl Application for CosmicViewer {
                             cache: HashMap::new(),
                             pending: HashSet::new(),
                         });
+                        self.core.nav_bar_set_toggled(true);
                         tasks.push(self.scroll_archive_into_view());
                         tasks.push(self.load_archive_window());
                     }
                     Err(error) => {
                         self.archive_generation = self.archive_generation.wrapping_add(1);
                         self.archive_files.clear();
-                        if let Some(nav_bar_was_active) = self.archive_nav_bar_was_active.take() {
-                            self.core
-                                .nav_bar_set_toggled(nav_bar_was_active || self.nav_auto_visible);
-                        }
+                        self.archive_nav_bar_was_active = None;
+                        self.hide_sidebars();
                         tracing::error!("Failed to open archive: {error}");
                         tasks.push(
                             self.toasts
@@ -3335,6 +3344,7 @@ impl Application for CosmicViewer {
                         tasks.push(self.update(ViewerMessage::Nav(NavMessage::GridActivate(idx))));
                     } else {
                         self.viewport.set_image(None, None);
+                        self.hide_sidebars();
                     }
 
                     // Trash the file
@@ -3470,13 +3480,9 @@ impl Application for CosmicViewer {
                             self.archive_files.clear();
                             self.archive_opening = false;
                             self.viewport.set_image(None, None);
+                            self.archive_nav_bar_was_active = None;
+                            self.hide_sidebars();
                             self.context_menu_position = None;
-                            if let Some(nav_bar_was_active) = self.archive_nav_bar_was_active.take()
-                            {
-                                self.core.nav_bar_set_toggled(
-                                    nav_bar_was_active || self.nav_auto_visible,
-                                );
-                            }
 
                             if let Some(window_id) = self.core.main_window_id() {
                                 tasks.push(self.set_window_title(
@@ -3498,6 +3504,27 @@ impl Application for CosmicViewer {
             }
             ViewerMessage::CloseToast(toast_id) => {
                 self.toasts.remove(toast_id);
+            }
+            ViewerMessage::SlideshowTick => {
+                if !self.slideshow_active {
+                    return Task::none();
+                }
+                if self
+                    .archive
+                    .as_ref()
+                    .is_some_and(|archive| archive.display_queue_index.is_some())
+                    || self
+                    .nav
+                    .current()
+                    .is_some_and(|path| self.cache.is_pending(path))
+                {
+                    return Task::none();
+                }
+                let Some(index) = slideshow_next_index(self.selected_index(), self.image_total())
+                else {
+                    return Task::none();
+                };
+                return self.update(ViewerMessage::Nav(NavMessage::GridActivate(index)));
             }
             ViewerMessage::KeyPressed(key, modifiers, text) => {
                 if matches!(key, Key::Named(Named::Home | Named::End)) {
@@ -3822,6 +3849,19 @@ impl Application for CosmicViewer {
                         self.annotate_color = AnnotateColor(t.color);
                     }
                     self.sync_text_format_models();
+                } else if modifiers == Modifiers::NONE
+                    && let Key::Character(character) = &key
+                    && character.as_str().eq_ignore_ascii_case("a")
+                {
+                    self.slideshow_active = !self.slideshow_active;
+                    return self
+                        .toasts
+                        .push(toaster::Toast::new(if self.slideshow_active {
+                            "Slideshow mode on"
+                        } else {
+                            "Slideshow mode off"
+                        }))
+                        .map(Action::App);
                 } else if !modifiers.control()
                     && !modifiers.alt()
                     && !modifiers.logo()
@@ -3893,6 +3933,7 @@ impl Application for CosmicViewer {
                     self.archive_opening = false;
                     self.viewport.cancel_tool();
                     self.viewport.set_image(None, None);
+                    self.hide_sidebars();
 
                     self.nav.set_images(dir, images, select.as_deref());
 
@@ -4120,6 +4161,9 @@ impl Application for CosmicViewer {
                                     }),
                                     Some(cached.image),
                                 );
+                                if self.config.show_navbar || self.nav_auto_visible {
+                                    self.core.nav_bar_set_toggled(true);
+                                }
                             }
                         }
                         tasks.push(self.load_nearby_thumbnails(idx, 5));
@@ -4132,6 +4176,10 @@ impl Application for CosmicViewer {
             },
             ViewerMessage::Context(page) => {
                 self.context_menu_position = None;
+                if !self.has_sidebar_content() {
+                    self.hide_sidebars();
+                    return Task::none();
+                }
                 self.auto_context_page = false;
                 if self.context_page == Some(page) {
                     self.context_page = None;
@@ -5315,6 +5363,9 @@ impl Application for CosmicViewer {
             }
             ViewerMessage::ShowNavbar(show_navbar) => {
                 config_set!(show_navbar, show_navbar);
+                if !show_navbar {
+                    self.nav_auto_visible = false;
+                }
                 if self.is_archive_mode() {
                     self.archive_nav_bar_was_active = Some(show_navbar);
                 }
@@ -5358,6 +5409,12 @@ impl Application for CosmicViewer {
             crate::watcher::watch_directory(self.nav.dir().map(std::path::Path::to_path_buf))
                 .map(ViewerMessage::WatcherEvent)
         };
+        let slideshow_sub = if self.slideshow_active {
+            iced::time::every(Duration::from_millis(self.page_turn_delay_ms))
+                .map(|_| ViewerMessage::SlideshowTick)
+        } else {
+            Subscription::none()
+        };
 
         Subscription::batch([
             event::listen_with(|event, _status, _id| match event {
@@ -5379,6 +5436,7 @@ impl Application for CosmicViewer {
                 _ => None,
             }),
             watcher_sub,
+            slideshow_sub,
         ])
     }
 }
@@ -5813,7 +5871,7 @@ mod tests {
     use super::{
         adjust_page_turn_delay, archive_display_request_allowed, archive_list_label,
         archive_sidebar_width, next_archive_in_directory, page_turn_allowed, recycle_log_line,
-        scan_archive_files, sidebar_edge_visibility, viewing_position_index,
+        scan_archive_files, sidebar_edge_visibility, slideshow_next_index, viewing_position_index,
         visible_item_scroll_offset,
     };
     use std::{
@@ -5834,29 +5892,39 @@ mod tests {
     #[test]
     fn sidebar_hover_edges_match_their_widths_and_ignore_outside_positions() {
         assert_eq!(
-            sidebar_edge_visibility(0.0, 1000.0, 250.0, 350.0),
+            sidebar_edge_visibility(0.0, 1000.0),
             (true, false)
         );
         assert_eq!(
-            sidebar_edge_visibility(250.0, 1000.0, 250.0, 350.0),
+            sidebar_edge_visibility(100.0, 1000.0),
             (true, false)
         );
         assert_eq!(
-            sidebar_edge_visibility(251.0, 1000.0, 250.0, 350.0),
+            sidebar_edge_visibility(101.0, 1000.0),
             (false, false)
         );
         assert_eq!(
-            sidebar_edge_visibility(650.0, 1000.0, 250.0, 350.0),
+            sidebar_edge_visibility(900.0, 1000.0),
             (false, true)
         );
         assert_eq!(
-            sidebar_edge_visibility(649.0, 1000.0, 250.0, 350.0),
+            sidebar_edge_visibility(899.0, 1000.0),
             (false, false)
         );
         assert_eq!(
-            sidebar_edge_visibility(-1.0, 1000.0, 250.0, 350.0),
+            sidebar_edge_visibility(-1.0, 1000.0),
             (false, false)
         );
+        assert_eq!(sidebar_edge_visibility(0.0, 0.0), (false, false));
+    }
+
+    #[test]
+    fn slideshow_advances_through_images_and_wraps_to_the_first() {
+        assert_eq!(slideshow_next_index(None, 0), None);
+        assert_eq!(slideshow_next_index(None, 3), Some(0));
+        assert_eq!(slideshow_next_index(Some(0), 3), Some(1));
+        assert_eq!(slideshow_next_index(Some(2), 3), Some(0));
+        assert_eq!(slideshow_next_index(Some(3), 3), Some(0));
     }
 
     #[test]
@@ -5904,11 +5972,11 @@ mod tests {
     }
 
     #[test]
-    fn page_turn_delay_can_be_halved_and_doubled() {
-        assert_eq!(adjust_page_turn_delay(10, true), 5);
-        assert_eq!(adjust_page_turn_delay(5, true), 2);
-        assert_eq!(adjust_page_turn_delay(1, true), 1);
+    fn page_turn_delay_changes_in_ten_millisecond_steps() {
+        assert_eq!(adjust_page_turn_delay(20, true), 10);
+        assert_eq!(adjust_page_turn_delay(10, true), 10);
         assert_eq!(adjust_page_turn_delay(10, false), 20);
+        assert_eq!(adjust_page_turn_delay(u64::MAX - 5, false), u64::MAX);
         assert_eq!(adjust_page_turn_delay(u64::MAX, false), u64::MAX);
     }
 

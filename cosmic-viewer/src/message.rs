@@ -2,12 +2,12 @@
 
 use cosmic::{
     iced::{
+        Point, Size,
         alignment::Horizontal,
         keyboard::{Key, Modifiers},
         widget::scrollable::Viewport,
-        Point, Size,
     },
-    widget::{color_picker::ColorPickerUpdate, segmented_button, ToastId},
+    widget::{ToastId, color_picker::ColorPickerUpdate, segmented_button},
 };
 use smol_str::SmolStr;
 use std::{path::PathBuf, sync::Arc};
@@ -86,6 +86,7 @@ pub enum ViewerMessage {
     WindowResized(Size),
     PointerMoved(Point),
     KeyPressed(Key, Modifiers, Option<SmolStr>),
+    SlideshowTick,
     Image(ImageMessage),
     Context(ContextMessage),
     Canvas(CanvasMessage),
