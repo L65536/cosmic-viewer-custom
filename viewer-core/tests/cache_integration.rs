@@ -166,6 +166,22 @@ fn remove_full_leaves_thumbnail() {
 }
 
 #[test]
+fn clear_full_leaves_thumbnails() {
+    let cache = ImageCache::with_defaults();
+    let path = PathBuf::from("/tmp/cache-clear-full/a.jpg");
+
+    cache.insert_full(path.clone(), dummy_cached(100, 100));
+    cache.insert_thumbnail(path.clone(), dummy_handle());
+    cache.set_pending(path.clone());
+
+    cache.clear_full();
+
+    assert!(cache.get_full(&path).is_none());
+    assert!(cache.get_thumbnail(&path).is_some());
+    assert!(!cache.is_pending(&path));
+}
+
+#[test]
 fn resize_cache_evicts_excess() {
     let cache = ImageCache::new(5, 100);
 

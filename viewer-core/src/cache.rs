@@ -145,27 +145,33 @@ impl ImageCache {
         if let Ok(mut cache) = self.thumbnails.lock() {
             cache.clear();
         }
-        if let Ok(mut set) = self.pending_thumbnails.lock() {
-            set.clear();
-        }
+        self.clear_pending_thumbnails();
     }
 
-    pub fn clear(&self) {
+    pub fn clear_full(&self) {
         if let Ok(mut cache) = self.full_images.lock() {
-            cache.clear();
-        }
-
-        if let Ok(mut cache) = self.thumbnails.lock() {
             cache.clear();
         }
 
         if let Ok(mut set) = self.pending.lock() {
             set.clear();
         }
+    }
 
+    pub fn clear_pending_thumbnails(&self) {
         if let Ok(mut set) = self.pending_thumbnails.lock() {
             set.clear();
         }
+    }
+
+    pub fn clear(&self) {
+        self.clear_full();
+
+        if let Ok(mut cache) = self.thumbnails.lock() {
+            cache.clear();
+        }
+
+        self.clear_pending_thumbnails();
     }
 }
 

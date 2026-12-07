@@ -145,12 +145,12 @@ fn viewing_position_index(total: usize, digit: usize) -> Option<usize> {
         .then(|| (total - 1) / 10 * digit + (total - 1) % 10 * digit / 10)
 }
 
-fn sidebar_edge_visibility(x: f32, width: f32) -> (bool, bool) {
+fn left_sidebar_edge_visible(x: f32, width: f32) -> bool {
     if width <= 0.0 || !(0.0..=width).contains(&x) {
-        return (false, false);
+        return false;
     }
     let edge_width = width * 0.1;
-    (x <= edge_width, x >= width - edge_width)
+    x <= edge_width
 }
 
 fn slideshow_next_index(current: Option<usize>, total: usize) -> Option<usize> {
@@ -316,7 +316,6 @@ pub struct CosmicViewer {
     archive_generation: u64,
     archive_nav_bar_was_active: Option<bool>,
     nav_auto_visible: bool,
-    auto_context_page: bool,
     pointer_position: Option<Point>,
     nav_bar_model: nav_bar::Model,
     cache: ImageCache,
@@ -416,7 +415,6 @@ impl CosmicViewer {
         self.nav_auto_visible = false;
         self.core.nav_bar_set_toggled(false);
         self.context_page = None;
-        self.auto_context_page = false;
         self.set_show_context(false);
     }
 
@@ -427,24 +425,16 @@ impl CosmicViewer {
             return;
         }
 
-        let edge_visibility = |position: Point| {
-            self.window_width.map_or((false, false), |width| {
-                sidebar_edge_visibility(position.x, width)
-            })
+        let edge_visible = |position: Point| {
+            self.window_width
+                .is_some_and(|width| left_sidebar_edge_visible(position.x, width))
         };
-        let (left_edge, right_edge) = edge_visibility(position);
-        let (previous_left_edge, previous_right_edge) =
-            previous_position.map_or((false, false), edge_visibility);
+        let left_edge = edge_visible(position);
+        let previous_left_edge = previous_position.is_some_and(edge_visible);
 
         if left_edge && !previous_left_edge {
             self.nav_auto_visible = true;
             self.core.nav_bar_set_toggled(true);
-        }
-
-        if right_edge && !previous_right_edge && self.context_page.is_none() {
-            self.context_page = Some(ContextMessage::ImageDetails);
-            self.auto_context_page = true;
-            self.set_show_context(true);
         }
     }
 
@@ -555,7 +545,8 @@ impl CosmicViewer {
             self.hide_sidebars();
             self.nav = NavState::new();
             self.nav_handles.clear();
-            self.cache.clear();
+            self.cache.clear_full();
+            self.cache.clear_pending_thumbnails();
             self.viewport.cancel_tool();
             self.viewport.revert_all();
             self.viewport.set_image(None, None);
@@ -2117,7 +2108,6 @@ impl Application for CosmicViewer {
             archive_generation: 0,
             archive_nav_bar_was_active: None,
             nav_auto_visible: false,
-            auto_context_page: false,
             pointer_position: None,
             nav_bar_model: nav_bar::Model::default(),
             cache: ImageCache::with_defaults(),
@@ -3599,8 +3589,12 @@ impl Application for CosmicViewer {
                     return Task::none();
                 }
 
-                if self.is_fullscreen && matches!(key, Key::Named(Named::Escape)) {
-                    return self.update(ViewerMessage::Canvas(CanvasMessage::Fullscreen));
+                if matches!(key, Key::Named(Named::Escape)) {
+                    if self.core.nav_bar_active() || self.context_page.is_some() {
+                        self.hide_sidebars();
+                        return Task::none();
+                    }
+                    return self.update(ViewerMessage::CloseRequested);
                 }
 
                 if matches!(key, Key::Named(Named::Delete)) && self.viewport.active_tool().is_none()
@@ -4180,7 +4174,6 @@ impl Application for CosmicViewer {
                     self.hide_sidebars();
                     return Task::none();
                 }
-                self.auto_context_page = false;
                 if self.context_page == Some(page) {
                     self.context_page = None;
                 } else {
@@ -5870,9 +5863,9 @@ fn tool_toggle_class(selected: bool) -> theme::Button {
 mod tests {
     use super::{
         adjust_page_turn_delay, archive_display_request_allowed, archive_list_label,
-        archive_sidebar_width, next_archive_in_directory, page_turn_allowed, recycle_log_line,
-        scan_archive_files, sidebar_edge_visibility, slideshow_next_index, viewing_position_index,
-        visible_item_scroll_offset,
+        archive_sidebar_width, left_sidebar_edge_visible, next_archive_in_directory,
+        page_turn_allowed, recycle_log_line, scan_archive_files, slideshow_next_index,
+        viewing_position_index, visible_item_scroll_offset,
     };
     use std::{
         fs,
@@ -5890,32 +5883,14 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_hover_edges_match_their_widths_and_ignore_outside_positions() {
-        assert_eq!(
-            sidebar_edge_visibility(0.0, 1000.0),
-            (true, false)
-        );
-        assert_eq!(
-            sidebar_edge_visibility(100.0, 1000.0),
-            (true, false)
-        );
-        assert_eq!(
-            sidebar_edge_visibility(101.0, 1000.0),
-            (false, false)
-        );
-        assert_eq!(
-            sidebar_edge_visibility(900.0, 1000.0),
-            (false, true)
-        );
-        assert_eq!(
-            sidebar_edge_visibility(899.0, 1000.0),
-            (false, false)
-        );
-        assert_eq!(
-            sidebar_edge_visibility(-1.0, 1000.0),
-            (false, false)
-        );
-        assert_eq!(sidebar_edge_visibility(0.0, 0.0), (false, false));
+    fn left_sidebar_hover_only_activates_at_the_left_edge() {
+        assert!(left_sidebar_edge_visible(0.0, 1000.0));
+        assert!(left_sidebar_edge_visible(100.0, 1000.0));
+        assert!(!left_sidebar_edge_visible(101.0, 1000.0));
+        assert!(!left_sidebar_edge_visible(900.0, 1000.0));
+        assert!(!left_sidebar_edge_visible(899.0, 1000.0));
+        assert!(!left_sidebar_edge_visible(-1.0, 1000.0));
+        assert!(!left_sidebar_edge_visible(0.0, 0.0));
     }
 
     #[test]
