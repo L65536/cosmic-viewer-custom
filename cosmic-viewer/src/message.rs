@@ -2,12 +2,12 @@
 
 use cosmic::{
     iced::{
-        Point, Size,
         alignment::Horizontal,
         keyboard::{Key, Modifiers},
         widget::scrollable::Viewport,
+        Point, Size,
     },
-    widget::{ToastId, color_picker::ColorPickerUpdate, segmented_button},
+    widget::{color_picker::ColorPickerUpdate, segmented_button, ToastId},
 };
 use smol_str::SmolStr;
 use std::{path::PathBuf, sync::Arc};
@@ -62,6 +62,11 @@ pub enum ViewerMessage {
     OpenFolderDialog,
     OpenRecent(usize),
     OpenContaining,
+    FolderListScanned(u64, PathBuf, Result<Vec<(PathBuf, String)>, String>),
+    FolderSelected(PathBuf),
+    FolderContentScanned(u64, PathBuf, Result<Option<PathBuf>, String>),
+    FolderListUp(PathBuf),
+    MainAreaClicked,
     Paste,
     Save,
     SaveAs,

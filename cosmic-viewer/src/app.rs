@@ -97,6 +97,7 @@ enum TextStyle {
 
 const ARCHIVE_CACHE_BUDGET: u64 = 256 * 1024 * 1024;
 const ARCHIVE_TEXTURE_LIMIT: u64 = 2048;
+const FOLDER_SIDEBAR_WIDTH: f32 = 220.0;
 
 fn page_turn_allowed(last_turn: Option<Instant>, now: Instant, delay: Duration) -> bool {
     last_turn.is_none_or(|last| now.duration_since(last) >= delay)
@@ -298,6 +299,72 @@ fn scan_archive_files(
     Ok(archives)
 }
 
+fn scan_folder_entries(
+    directory: &Path,
+    include_hidden: bool,
+) -> std::io::Result<Vec<(PathBuf, String)>> {
+    let mut folders = Vec::new();
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if (!include_hidden && name.starts_with('.')) || !entry.file_type()?.is_dir() {
+            continue;
+        }
+
+        let mut archives = 0;
+        let mut images = 0;
+        let mut subfolders = 0;
+        for child in std::fs::read_dir(&path)? {
+            let child = child?;
+            let child_path = child.path();
+            if !include_hidden
+                && child
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|child_name| child_name.starts_with('.'))
+            {
+                continue;
+            }
+            let file_type = child.file_type()?;
+            if file_type.is_dir() {
+                subfolders += 1;
+            } else if file_type.is_file() {
+                if is_supported_archive(&child_path) {
+                    archives += 1;
+                } else if is_supported_image(&child_path) {
+                    images += 1;
+                }
+            }
+        }
+
+        let (count, plural_kind, singular_kind) = if archives > 0 {
+            (archives, "archives", "archive")
+        } else if images > 0 {
+            (images, "images", "image")
+        } else if subfolders > 0 {
+            (subfolders, "sub folders", "sub folder")
+        } else {
+            (0, "items", "item")
+        };
+        let kind = if count == 1 {
+            singular_kind
+        } else {
+            plural_kind
+        };
+        folders.push((path, format!("{name}({count} {kind})")));
+    }
+    folders.sort_by(|(left, _), (right, _)| {
+        let left_name = left.file_name().unwrap_or_default().to_string_lossy();
+        let right_name = right.file_name().unwrap_or_default().to_string_lossy();
+        left_name
+            .to_lowercase()
+            .cmp(&right_name.to_lowercase())
+            .then_with(|| left_name.cmp(&right_name))
+    });
+    Ok(folders)
+}
+
 // reason: independent UI toggle flags (text styles, popups, fullscreen, prefs);
 // grouping into a bitflags type would obscure their distinct meanings.
 #[allow(clippy::struct_excessive_bools)]
@@ -311,6 +378,11 @@ pub struct CosmicViewer {
     nav: NavState,
     archive: Option<ArchiveView>,
     archive_files: Vec<(PathBuf, u64)>,
+    folder_list_dir: Option<PathBuf>,
+    folder_entries: Vec<(PathBuf, String)>,
+    selected_folder: Option<PathBuf>,
+    folder_list_generation: u64,
+    folder_open_generation: u64,
     archive_cover_unavailable: HashSet<PathBuf>,
     archive_opening: bool,
     archive_generation: u64,
@@ -353,6 +425,7 @@ pub struct CosmicViewer {
     has_custom_color: bool,
     selected_shape: AnnotateTool,
     window_width: Option<f32>,
+    window_height: Option<f32>,
     is_fullscreen: bool,
     saved_nav_toggled: bool,
     wallpaper_dialog: Option<PathBuf>,
@@ -408,7 +481,96 @@ fn trim_archive_cache(archive: &mut ArchiveView) {
 
 impl CosmicViewer {
     fn has_sidebar_content(&self) -> bool {
-        self.archive.is_some() || self.viewport.image().is_some()
+        self.folder_list_dir.is_some() || self.archive.is_some() || self.viewport.image().is_some()
+    }
+
+    fn load_folder_list(&mut self, directory: PathBuf) -> Task<Action<ViewerMessage>> {
+        self.folder_list_generation = self.folder_list_generation.wrapping_add(1);
+        let generation = self.folder_list_generation;
+        self.folder_list_dir = Some(directory.clone());
+        self.folder_entries.clear();
+        let include_hidden = self.config.show_hidden_files;
+
+        future(async move {
+            let scan_directory = directory.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                scan_folder_entries(&scan_directory, include_hidden)
+            })
+            .await
+            .map_err(|error| format!("Failed to scan folders: {error}"))
+            .and_then(|result| result.map_err(|error| format!("Failed to scan folders: {error}")));
+            Action::App(ViewerMessage::FolderListScanned(
+                generation, directory, result,
+            ))
+        })
+    }
+
+    fn load_folder_list_for_current_directory(
+        &mut self,
+        directory: PathBuf,
+    ) -> Task<Action<ViewerMessage>> {
+        let list_directory = directory
+            .parent()
+            .map_or_else(|| directory.clone(), Path::to_path_buf);
+        self.selected_folder = Some(directory);
+        self.load_folder_list(list_directory)
+    }
+
+    fn folder_sidebar(&self) -> Element<'_, Action<ViewerMessage>> {
+        let Some(list_directory) = self.folder_list_dir.as_ref() else {
+            return Space::new()
+                .width(Length::Fixed(self.folder_sidebar_width()))
+                .into();
+        };
+
+        let folder_row = |label: String, path: PathBuf, is_parent: bool, selected: bool| {
+            let row = container(text(label))
+                .width(Length::Fill)
+                .padding([7.0, 9.0])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(if selected {
+                        Color::from_rgb(0.20, 0.32, 0.48)
+                    } else {
+                        Color::TRANSPARENT
+                    })),
+                    text_color: Some(Color::WHITE),
+                    ..Default::default()
+                });
+            let message = if is_parent {
+                ViewerMessage::FolderListUp(path)
+            } else {
+                ViewerMessage::FolderSelected(path)
+            };
+            mouse_area(row).on_press(Action::App(message))
+        };
+
+        let mut rows = Column::new();
+        if let Some(parent) = list_directory.parent() {
+            rows = rows.push(folder_row(
+                "..".to_string(),
+                parent.to_path_buf(),
+                true,
+                false,
+            ));
+        }
+        for (path, label) in &self.folder_entries {
+            rows = rows.push(folder_row(
+                label.clone(),
+                path.clone(),
+                false,
+                self.selected_folder.as_ref() == Some(path),
+            ));
+        }
+
+        container(scrollable(rows).height(Length::Fill))
+            .width(Length::Fixed(self.folder_sidebar_width()))
+            .height(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.08, 0.08, 0.08))),
+                text_color: Some(Color::WHITE),
+                ..Default::default()
+            })
+            .into()
     }
 
     fn hide_sidebars(&mut self) {
@@ -446,6 +608,27 @@ impl CosmicViewer {
     fn image_sidebar_panel_width(&self) -> f32 {
         let space_xxs = f32::from(theme::active().cosmic().spacing.space_xxs);
         space_xxs.mul_add(2.0, self.config.thumbnail_size.pixels() as f32) + 36.0
+    }
+
+    fn folder_sidebar_width(&self) -> f32 {
+        if self.is_narrow() {
+            self.window_width.map_or(FOLDER_SIDEBAR_WIDTH, |width| {
+                (width * 0.45).clamp(120.0, FOLDER_SIDEBAR_WIDTH)
+            })
+        } else {
+            FOLDER_SIDEBAR_WIDTH
+        }
+    }
+
+    fn archive_panel_width(&self) -> f32 {
+        if self.is_narrow() {
+            let spacing = f32::from(theme::active().cosmic().spacing.space_xxs);
+            self.window_width.map_or(0.0, |width| {
+                (width - self.folder_sidebar_width() - spacing).max(0.0)
+            })
+        } else {
+            archive_sidebar_width(self.window_width)
+        }
     }
 
     fn selected_index(&self) -> Option<usize> {
@@ -531,6 +714,9 @@ impl CosmicViewer {
     fn open_path(&mut self, path: PathBuf) -> Task<Action<ViewerMessage>> {
         self.last_wheel_page = None;
         self.last_keyboard_page = None;
+        let folder_list_task = get_image_dir(&path).map_or_else(Task::none, |directory| {
+            self.load_folder_list_for_current_directory(directory)
+        });
         if path.is_file() && is_supported_archive(&path) {
             self.archive_generation = self.archive_generation.wrapping_add(1);
             let generation = self.archive_generation;
@@ -583,6 +769,7 @@ impl CosmicViewer {
                         .map_err(|error| format!("Failed to scan archive files: {error}"));
                     Action::App(ViewerMessage::ArchiveFilesScanned(generation, result))
                 }),
+                folder_list_task,
                 title_task,
             ]);
         }
@@ -626,6 +813,7 @@ impl CosmicViewer {
                         dir_clone, images, select, generation,
                     )))
                 }),
+                folder_list_task,
             ])
         } else if path.is_file()
             && is_supported_image(&path)
@@ -2103,6 +2291,11 @@ impl Application for CosmicViewer {
             nav: NavState::new(),
             archive: None,
             archive_files: Vec::new(),
+            folder_list_dir: None,
+            folder_entries: Vec::new(),
+            selected_folder: None,
+            folder_list_generation: 0,
+            folder_open_generation: 0,
             archive_cover_unavailable: HashSet::new(),
             archive_opening: false,
             archive_generation: 0,
@@ -2179,6 +2372,7 @@ impl Application for CosmicViewer {
                 .build(),
             show_text_format_menu: false,
             window_width: Some(0.0),
+            window_height: None,
             is_fullscreen: false,
             saved_nav_toggled: false,
             wallpaper_dialog: None,
@@ -2325,26 +2519,33 @@ impl Application for CosmicViewer {
                 .id(self.scroll_id.clone())
                 .on_scroll(|viewport| Action::App(ViewerMessage::NavScroll(viewport)));
 
+            let archive_panel = container(content)
+                .width(Length::Fixed(self.archive_panel_width()))
+                .height(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgb(0.08, 0.08, 0.08))),
+                    text_color: Some(Color::WHITE),
+                    ..Default::default()
+                });
             return Some(
-                container(content)
-                    .width(Length::Fixed(archive_sidebar_width(self.window_width)))
+                Row::new()
+                    .push(self.folder_sidebar())
+                    .push(archive_panel)
                     .height(Length::Fill)
-                    .style(|_| container::Style {
-                        background: Some(Background::Color(Color::from_rgb(0.08, 0.08, 0.08))),
-                        text_color: Some(Color::WHITE),
-                        ..Default::default()
-                    })
                     .into(),
             );
         }
 
         if self.is_archive_mode() {
             return Some(
-                container(
-                    Space::new().width(Length::Fixed(archive_sidebar_width(self.window_width))),
-                )
-                .height(Length::Fill)
-                .into(),
+                Row::new()
+                    .push(self.folder_sidebar())
+                    .push(
+                        container(Space::new().width(Length::Fixed(self.archive_panel_width())))
+                            .height(Length::Fill),
+                    )
+                    .height(Length::Fill)
+                    .into(),
             );
         }
 
@@ -2437,17 +2638,22 @@ impl Application for CosmicViewer {
         let nav_width = if self.is_narrow() {
             // Narrow mode: overlay the view, filling window width minus a space_xxs gutter.
             self.window_width.map_or(Length::Fill, |w| {
-                Length::Fixed((w - space_xxs).max(panel_width))
+                Length::Fixed((w - space_xxs - self.folder_sidebar_width()).max(0.0))
             })
         } else {
             Length::Fixed(panel_width)
         };
 
         Some(
-            container(scrollable)
-                .width(nav_width)
+            Row::new()
+                .push(self.folder_sidebar())
+                .push(
+                    container(scrollable)
+                        .width(nav_width)
+                        .height(Length::Fill)
+                        .class(theme::Container::custom(nav_bar::nav_bar_style)),
+                )
                 .height(Length::Fill)
-                .class(theme::Container::custom(nav_bar::nav_bar_style))
                 .into(),
         )
     }
@@ -2491,7 +2697,7 @@ impl Application for CosmicViewer {
                             .height(Length::Fill)
                             .align_x(Horizontal::Left)
                             .align_y(Vertical::Bottom)
-                            .padding(12),
+                            .padding([0, 0, 2, 2]),
                     ]
                     .into()
                 } else {
@@ -2528,7 +2734,7 @@ impl Application for CosmicViewer {
                         });
 
                 // Make just the badge clickable, not the full-size overlay.
-                let badge = mouse_area(badge).on_press(ViewerMessage::OpenFolderDialog);
+                let badge = mouse_area(badge).on_press(ViewerMessage::OpenContaining);
 
                 stack![
                     canvas,
@@ -2537,7 +2743,7 @@ impl Application for CosmicViewer {
                         .height(Length::Fill)
                         .align_x(Horizontal::Left)
                         .align_y(Vertical::Bottom)
-                        .padding(12),
+                        .padding([0, 0, 2, 2]),
                 ]
                 .into()
             } else {
@@ -3093,9 +3299,120 @@ impl Application for CosmicViewer {
                     })
                     .or_else(|| self.nav.dir().map(Path::to_path_buf));
                 if let Some(directory) = containing_directory
-                    && let Err(error) = open::that(directory)
+                    && let Err(error) = open::that_detached(directory)
                 {
                     tracing::error!("Failed to open containing folder: {error}");
+                }
+            }
+            ViewerMessage::FolderListScanned(generation, directory, result) => {
+                if generation != self.folder_list_generation
+                    || self.folder_list_dir.as_ref() != Some(&directory)
+                {
+                    return Task::none();
+                }
+                match result {
+                    Ok(folders) => self.folder_entries = folders,
+                    Err(error) => {
+                        tracing::error!("{error}");
+                        tasks.push(
+                            self.toasts
+                                .push(toaster::Toast::new(error))
+                                .map(Action::App),
+                        );
+                    }
+                }
+            }
+            ViewerMessage::FolderSelected(directory) => {
+                if self.guard_unsaved(ViewerMessage::FolderSelected(directory.clone())) {
+                    return Task::none();
+                }
+                self.selected_folder = Some(directory.clone());
+                self.folder_open_generation = self.folder_open_generation.wrapping_add(1);
+                let generation = self.folder_open_generation;
+                let include_hidden = self.config.show_hidden_files;
+                let sort_mode = self.config.sort_mode;
+                let sort_order = self.config.sort_order;
+                tasks.push(future(async move {
+                    let scan_directory = directory.clone();
+                    let result = match tokio::task::spawn_blocking(move || {
+                        scan_archive_files(&scan_directory, include_hidden)
+                    })
+                    .await
+                    .map_err(|error| format!("Failed to scan folder: {error}"))
+                    .and_then(|result| {
+                        result.map_err(|error| format!("Failed to scan folder: {error}"))
+                    }) {
+                        Ok(archives) => {
+                            if let Some((archive, _)) = archives.first() {
+                                Ok(Some(archive.clone()))
+                            } else {
+                                let images =
+                                    scan_dir(&directory, include_hidden, sort_mode, sort_order)
+                                        .await;
+                                Ok(images.into_iter().next())
+                            }
+                        }
+                        Err(error) => Err(error),
+                    };
+                    Action::App(ViewerMessage::FolderContentScanned(
+                        generation, directory, result,
+                    ))
+                }));
+            }
+            ViewerMessage::FolderContentScanned(generation, directory, result) => {
+                if generation != self.folder_open_generation {
+                    return Task::none();
+                }
+                match result {
+                    Ok(path) => tasks.push(self.open_path(path.unwrap_or(directory))),
+                    Err(error) => {
+                        self.selected_folder = self
+                            .archive
+                            .as_ref()
+                            .and_then(|archive| archive.catalog.path().parent())
+                            .or_else(|| self.nav.dir())
+                            .map(Path::to_path_buf);
+                        tracing::error!("{error}");
+                        tasks.push(
+                            self.toasts
+                                .push(toaster::Toast::new(error))
+                                .map(Action::App),
+                        );
+                    }
+                }
+            }
+            ViewerMessage::FolderListUp(directory) => {
+                self.folder_open_generation = self.folder_open_generation.wrapping_add(1);
+                self.selected_folder = self.folder_list_dir.clone();
+                tasks.push(self.load_folder_list(directory));
+            }
+            ViewerMessage::MainAreaClicked => {
+                if self.core.nav_bar_active()
+                    && let Some(position) = self.pointer_position
+                {
+                    let sidebar_width = if self.is_narrow() {
+                        self.window_width
+                            .map_or(self.folder_sidebar_width(), |width| {
+                                width - f32::from(theme::active().cosmic().spacing.space_xxs)
+                            })
+                    } else {
+                        self.folder_sidebar_width()
+                            + if self.is_archive_mode() {
+                                self.archive_panel_width()
+                            } else {
+                                self.image_sidebar_panel_width()
+                            }
+                    };
+                    let above_content = position.y >= 48.0;
+                    let has_toolbar = self.viewport.image().is_some() && !self.is_fullscreen;
+                    let above_toolbar = !has_toolbar
+                        || self
+                            .window_height
+                            .is_none_or(|height| position.y < height - 72.0);
+                    if position.x >= sidebar_width && above_content && above_toolbar {
+                        self.nav_auto_visible = false;
+                        self.core.nav_bar_set_toggled(false);
+                    }
                 }
             }
             ViewerMessage::Save => {
@@ -3228,6 +3545,9 @@ impl Application for CosmicViewer {
             ViewerMessage::WatcherRescan => {
                 self.watcher_rescan_pending = false;
                 tasks.push(self.reload_image_list());
+                if let Some(directory) = self.folder_list_dir.clone() {
+                    tasks.push(self.load_folder_list(directory));
+                }
             }
             ViewerMessage::SetWallpaper => {
                 self.context_menu_position = None;
@@ -3845,6 +4165,18 @@ impl Application for CosmicViewer {
                     self.sync_text_format_models();
                 } else if modifiers == Modifiers::NONE
                     && let Key::Character(character) = &key
+                    && character.as_str() == " "
+                {
+                    self.nav_auto_visible = false;
+                    self.core.nav_bar_set_toggled(!self.core.nav_bar_active());
+                    return Task::none();
+                } else if modifiers == Modifiers::NONE
+                    && let Key::Character(character) = &key
+                    && character.as_str().eq_ignore_ascii_case("o")
+                {
+                    return self.update(ViewerMessage::OpenFileDialog);
+                } else if modifiers == Modifiers::NONE
+                    && let Key::Character(character) = &key
                     && character.as_str().eq_ignore_ascii_case("a")
                 {
                     self.slideshow_active = !self.slideshow_active;
@@ -3907,6 +4239,7 @@ impl Application for CosmicViewer {
             }
             ViewerMessage::WindowResized(size) => {
                 self.window_width = Some(size.width);
+                self.window_height = Some(size.height);
                 if let Some(position) = self.pointer_position {
                     self.update_sidebar_hover(position);
                 }
@@ -5420,6 +5753,9 @@ impl Application for CosmicViewer {
                 iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
                     Some(ViewerMessage::PointerMoved(position))
                 }
+                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+                    iced::mouse::Button::Left,
+                )) => Some(ViewerMessage::MainAreaClicked),
                 iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                     key,
                     modifiers,
@@ -5864,8 +6200,8 @@ mod tests {
     use super::{
         adjust_page_turn_delay, archive_display_request_allowed, archive_list_label,
         archive_sidebar_width, left_sidebar_edge_visible, next_archive_in_directory,
-        page_turn_allowed, recycle_log_line, scan_archive_files, slideshow_next_index,
-        viewing_position_index, visible_item_scroll_offset,
+        page_turn_allowed, recycle_log_line, scan_archive_files, scan_folder_entries,
+        slideshow_next_index, viewing_position_index, visible_item_scroll_offset,
     };
     use std::{
         fs,
@@ -6041,6 +6377,44 @@ mod tests {
                 .map(|(path, size)| (path.file_name().unwrap().to_owned(), *size))
                 .collect::<Vec<_>>(),
             vec![("a.zip".into(), 5), ("b.RAR".into(), 6),]
+        );
+
+        fs::remove_dir_all(directory).expect("remove test directory");
+    }
+
+    #[test]
+    fn folder_entries_count_supported_content_and_hide_hidden_folders() {
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("system clock is after Unix epoch")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "cosmic-viewer-folder-list-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(directory.join("archive-folder/subfolder"))
+            .expect("create archive folder");
+        fs::create_dir_all(directory.join("image-folder")).expect("create image folder");
+        fs::create_dir_all(directory.join("nested-folder/child")).expect("create nested folder");
+        fs::create_dir_all(directory.join("empty-folder")).expect("create empty folder");
+        fs::create_dir_all(directory.join(".hidden-folder")).expect("create hidden folder");
+        fs::write(directory.join("archive-folder/photo.zip"), []).expect("create archive");
+        fs::write(directory.join("archive-folder/photo.png"), []).expect("create image");
+        fs::write(directory.join("image-folder/a.png"), []).expect("create first image");
+        fs::write(directory.join("image-folder/b.jpg"), []).expect("create second image");
+
+        let entries = scan_folder_entries(&directory, false).expect("scan folder entries");
+        assert_eq!(
+            entries
+                .iter()
+                .map(|(_, label)| label.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "archive-folder(1 archive)",
+                "empty-folder(0 items)",
+                "image-folder(2 images)",
+                "nested-folder(1 sub folder)",
+            ]
         );
 
         fs::remove_dir_all(directory).expect("remove test directory");
